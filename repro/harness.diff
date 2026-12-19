@@ -1,0 +1,338 @@
+# fork: https://github.com/logic-star-ai/swt-bench.git
+# base commit: be12d4c8e7a5315a6bd60b0cad72736e96a4af3e 2026-11-04 12:56:33 +0100 Merge pull request #53 from logic-star-ai/feat/bugstack-verified-results
+# 新增文件 src/docker_client.py 已包含在 benchmark/swt-bench/work/upstream/ 里。
+
+diff --git a/src/constants.py b/src/constants.py
+index 4805b26..65d5a48 100644
+--- a/src/constants.py
++++ b/src/constants.py
+@@ -461,6 +461,8 @@ for k in ["3.0", "3.1", "3.2", "3.3", "3.4", "3.5", "4.0", "4.1", "4.2", "4.3",
+         "pre_install"
+     ].extend([
+         "sed -i 's/Jinja2>=2.3/Jinja2<3.0/' setup.py",
++        # docutils>=0.19 移除了 docutils.utils.roman，sphinx 3.x/4.x 的 latex writer 会导入失败。
++        r'''sed -i "s/'docutils>=\([0-9.]*\)'/'docutils>=\1,<0.18'/" setup.py''',
+         "sed -i 's/sphinxcontrib-applehelp/sphinxcontrib-applehelp<=1.0.7/' setup.py",
+         "sed -i 's/sphinxcontrib-devhelp/sphinxcontrib-devhelp<=1.0.5/' setup.py",
+         "sed -i 's/sphinxcontrib-qthelp/sphinxcontrib-qthelp<=1.0.6/' setup.py",
+@@ -532,6 +534,13 @@ for k in ["4.1", "4.2", "4.3", "5.0", "5.1", "5.2"]:
+     MAP_VERSION_TO_INSTALL_ASTROPY[k]["pre_install"] = [
+         'sed -i \'s/requires = \\["setuptools",/requires = \\["setuptools==68.0.0",/\' pyproject.toml'
+     ]
++# 3.x 没有 pyproject，build isolation 会装最新 setuptools（81+ 移除 pkg_resources）；
++# 改用环境里已固定的 setuptools==68.0.0，并补上构建扩展需要的 Cython / jinja2。
++for k in ["3.0", "3.1", "3.2"]:
++    MAP_VERSION_TO_INSTALL_ASTROPY[k]["install"] = (
++        "python -m pip install --no-build-isolation -e .[test] --verbose"
++    )
++    MAP_VERSION_TO_INSTALL_ASTROPY[k]["pip_packages"] += ["Cython==0.29.37", "jinja2==3.1.4"]
+ TEST_ASTROPY_PYTEST = "pytest -rA -vv -o console_output_style=classic --tb=no"
+ MAP_VERSION_TO_INSTALL_ASTROPY.update(
+     {
+@@ -617,6 +626,10 @@ MAP_VERSION_TO_INSTALL_PYLINT["2.8"]["pip_packages"] = ["pyenchant==3.2"]
+ MAP_VERSION_TO_INSTALL_PYLINT["2.8"]["pre_install"] = [
+     "apt-get update && apt-get install -y libenchant-2-dev hunspell-en-us"
+ ]
++# 2.15 的 pyproject 锁 setuptools~=62.6，缺 PEP 660 build_editable 钩子；
++# 改用环境里固定的新版 setuptools 做非隔离安装。
++MAP_VERSION_TO_INSTALL_PYLINT["2.15"]["install"] = "python -m pip install --no-build-isolation -e ."
++MAP_VERSION_TO_INSTALL_PYLINT["2.15"]["pip_packages"] = ["setuptools==69.5.1", "wheel==0.43.0"]
+ MAP_VERSION_TO_INSTALL_PYLINT.update(
+     {
+         k: {
+diff --git a/src/docker_build.py b/src/docker_build.py
+index 46405c6..bd9bc08 100644
+--- a/src/docker_build.py
++++ b/src/docker_build.py
+@@ -1,4 +1,5 @@
+ import logging
++import os
+ import re
+ import subprocess
+ import traceback
+@@ -20,6 +21,7 @@ from src.test_spec import (
+     make_test_spec,
+     TestSpec
+ )
++from src.docker_client import get_docker_client
+ from src.docker_utils import (
+     cleanup_container,
+     remove_image,
+@@ -86,6 +88,8 @@ def docker_build_api(
+         decode=True,
+         platform=platform,
+         nocache=nocache,
++        # 受限 Pod 里的 rootless daemon 建不了桥接网络，构建步骤同样走宿主网络。
++        network_mode=os.environ.get("SWT_CONTAINER_NETWORK") or None,
+     )
+ 
+     # Log the build process continuously
+@@ -151,6 +155,9 @@ def build_image(
+         with open(dockerfile_path, "w") as f:
+             f.write(dockerfile)
+ 
++        # Parallel evaluators can rewrite logs while Docker archives this directory.
++        (build_dir / ".dockerignore").write_text("*.log\n")
++
+         # Build the image
+         if build_mode == "cli":
+             response = docker_build_cli(
+@@ -244,7 +251,7 @@ def build_base_image_from_exec_spec(
+         exec_spec
+         force_rebuild (bool): Whether to force rebuild the images even if they already exist
+     """
+-    client = docker.from_env()
++    client = get_docker_client()
+ 
+     image_name = exec_spec.base_image_key
+     dockerfile = exec_spec.base_dockerfile
+@@ -291,7 +298,7 @@ def build_env_image_from_exec_spec(
+         exec_spec
+         force_rebuild (bool): Whether to force rebuild the images even if they already exist
+     """
+-    client = docker.from_env()
++    client = get_docker_client()
+ 
+     image_name = exec_spec.env_image_key
+ 
+@@ -313,6 +320,16 @@ def build_env_image_from_exec_spec(
+     platform = exec_spec.platform
+ 
+     with Locker(f"./locks/{image_name}_"): # prevent other processes from checking whether image exists while we are building. Allow for async wait (?)
++        # 预构建的精简环境镜像优先复用：老版本 matplotlib 的 environment.yml 会让 conda
++        # 求解卡死几个小时，而构建同一个 tag 时还会把已有的 tag 摘掉。
++        slim_name = image_name.replace(":latest", ":slim")
++        try:
++            slim_image = client.images.get(slim_name)
++            slim_image.tag(image_name.split(":")[0], tag="latest")
++            print(f"复用预构建环境镜像 {slim_name}")
++            return
++        except docker.errors.ImageNotFound:
++            pass
+         try:
+             env_image = client.images.get(exec_spec.env_image_key)
+             if env_image.attrs["Created"] < base_image.attrs["Created"]:
+@@ -561,7 +578,7 @@ def build_instance_image_from_exec_spec(
+         client (docker.DockerClient): Docker client to use for building the image
+         nocache (bool): Whether to use the cache when building
+     """
+-    client = docker.from_env()
++    client = get_docker_client()
+ 
+     # Get the image names and dockerfile for the instance image
+     image_name = exec_spec.instance_image_key
+@@ -732,6 +749,8 @@ def build_container(
+ 
+         # Create the container
+         logger.info(f"Creating container for {exec_spec.instance_id}...")
++        # 受限 Pod 里的 rootless daemon 建不了桥接网络，宿主网络由环境变量统一打开。
++        network_mode = os.environ.get("SWT_CONTAINER_NETWORK") or None
+         container = client.containers.create(
+             image=exec_spec.instance_image_key,
+             name=exec_spec.get_instance_container_name(),
+@@ -740,6 +759,7 @@ def build_container(
+             command="tail -f /dev/null",
+             nano_cpus=nano_cpus,
+             platform=exec_spec.platform,
++            network_mode=network_mode,
+         )
+         logger.info(f"Container for {exec_spec.instance_id} created: {container.id}")
+         return container
+@@ -756,4 +776,4 @@ def start_container(exec_spec: ExecSpec, client: docker.DockerClient, logger: lo
+     container = build_container(exec_spec, client, logger, exec_spec.rm_image, exec_spec.force_rebuild, build_mode)
+     container.start()
+     logger.info(f"Container for {exec_spec.instance_id} started: {container.id}")
+-    return container
+\ No newline at end of file
++    return container
+diff --git a/src/docker_utils.py b/src/docker_utils.py
+index ee0c1c7..fec9f6e 100644
+--- a/src/docker_utils.py
++++ b/src/docker_utils.py
+@@ -8,6 +8,8 @@ import signal
+ import gzip
+ import threading
+ import traceback
++import time
++import sys
+ from pathlib import Path
+ import tarfile
+ from typing import Literal
+@@ -118,6 +120,10 @@ def remove_image(client, image_id, logger=None):
+ 
+     try:
+         log_info(f"Attempting to remove image {image_id}...")
++        if "exec.env" in str(image_id):
++            # 预构建的环境镜像会被反复删掉，这里打印调用栈定位是谁删的。
++            print(f"REMOVE ENV IMAGE {image_id}", file=sys.stderr)
++            traceback.print_stack(file=sys.stderr)
+         client.images.remove(image_id, force=True)
+         log_info(f"Image {image_id} removed.")
+     except Exception as e:
+@@ -283,8 +289,14 @@ def list_images(client: docker.DockerClient):
+     """
+     List all images from the Docker client.
+     """
+-    # don't use this in multi-threaded context
+-    return {tag for i in client.images.list(all=True) for tag in i.tags}
++    # 旁路清理会并发删镜像，列举和读取之间镜像可能已经消失。重试几次，
++    # 仍然失败就当作没有镜像，交给后面的构建流程处理。
++    for _ in range(5):
++        try:
++            return {tag for i in client.images.list(all=True) for tag in i.tags}
++        except docker.errors.ImageNotFound:
++            time.sleep(1)
++    return set()
+ 
+ 
+ def clean_images(
+diff --git a/src/exec_spec.py b/src/exec_spec.py
+index 60868af..32c634d 100644
+--- a/src/exec_spec.py
++++ b/src/exec_spec.py
+@@ -102,8 +102,10 @@ class ExecSpec:
+                 "unittest") or cleaned_test_cmd.strip().startswith("tox"):
+             trace_test_cmd = f"{trace_pattern} -m {cleaned_test_cmd}"
+         elif cleaned_test_cmd.strip().startswith("PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning'"):
+-            cleaned_test_cmd = cleaned_test_cmd.strip("PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning'").strip()
+-            trace_test_cmd = f"PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning' {trace_pattern} {cleaned_test_cmd}"
++            # str.strip() 按字符集裁剪，会把末尾 test_*.py 的 y 一并削掉（sympy 指令退化成 test_*.p）。
++            prefix = "PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning'"
++            cleaned_test_cmd = cleaned_test_cmd.strip()[len(prefix):].strip()
++            trace_test_cmd = f"{prefix} {trace_pattern} {cleaned_test_cmd}"
+         else:
+             trace_test_cmd = f"{trace_pattern} {cleaned_test_cmd}"
+         return trace_test_cmd
+diff --git a/src/main.py b/src/main.py
+index 15e1974..92b0138 100644
+--- a/src/main.py
++++ b/src/main.py
+@@ -17,6 +17,7 @@ from src.docker_utils import (
+     clean_images,
+ )
+ 
++from src.docker_client import get_docker_client
+ from src.dataset import get_dataset_from_preds, get_gold_predictions
+ from src.utils import str2bool
+ from run_evaluation import run_instances, make_run_report
+@@ -48,7 +49,7 @@ def run(
+     # set open file limit
+     assert len(run_id) > 0, "Run ID must be provided"
+     resource.setrlimit(resource.RLIMIT_NOFILE, (open_file_limit, open_file_limit))
+-    client = docker.from_env()
++    client = get_docker_client()
+ 
+     # load predictions as map of instance_id to prediction
+     if predictions_path == 'gold':
+diff --git a/src/prepare_images.py b/src/prepare_images.py
+index ce24460..5b2f8aa 100644
+--- a/src/prepare_images.py
++++ b/src/prepare_images.py
+@@ -1,4 +1,5 @@
+ import docker
++from src.docker_client import get_docker_client
+ import resource
+ 
+ from argparse import ArgumentParser
+@@ -68,7 +69,7 @@ def main(
+     """
+     # Set open file limit
+     resource.setrlimit(resource.RLIMIT_NOFILE, (open_file_limit, open_file_limit))
+-    client = docker.from_env()
++    client = get_docker_client()
+ 
+     # Filter out instances that were not specified
+     dataset = load_swebench_dataset(dataset_name, split)
+diff --git a/src/remove_containers.py b/src/remove_containers.py
+index fc53876..51a71ab 100644
+--- a/src/remove_containers.py
++++ b/src/remove_containers.py
+@@ -2,6 +2,7 @@ import json
+ from argparse import ArgumentParser
+ 
+ import docker
++from src.docker_client import get_docker_client
+ 
+ """
+ Script for removing containers associated with specified instance IDs.
+@@ -24,7 +25,7 @@ def main(instance_ids, predictions_path):
+ 
+     for instance_id in all_ids:
+         try:
+-            client = docker.from_env()
++            client = get_docker_client()
+             container = client.containers.get(f"sweb.eval.{instance_id}")
+             container.stop()
+             container.remove()
+diff --git a/src/run_evaluation.py b/src/run_evaluation.py
+index 44ab886..c01de61 100644
+--- a/src/run_evaluation.py
++++ b/src/run_evaluation.py
+@@ -19,6 +19,7 @@ from src.constants import (
+     APPLY_PATCH_FAIL,
+     APPLY_PATCH_PASS
+ )
++from src.docker_client import get_docker_client
+ from src.docker_utils import (
+     remove_image,
+     copy_to_container,
+@@ -43,8 +44,9 @@ class EvaluationError(Exception):
+         self.logger = logger
+ 
+     def __str__(self):
+-        log_msg = traceback.format_exc()
+-        self.logger.info(log_msg)
++        # 这里不再写日志：失败路径会反复格式化同一个异常，每次格式化都追加一段
++        # traceback，单个失败题目的 run_instance.log 能涨到几个 GB。
++        # 调用方已经把自己的 traceback 写进日志。
+         return (
+             f"{self.instance_id}: {super().__str__()}\n"
+             f"Check ({self.log_file}) for more information."
+@@ -61,7 +63,7 @@ def extract_model_patch(exec_spec: ExecSpec, raw_model_patch: str, patch_types:
+         logger, _ = setup_logging(log_dir, exec_spec.instance_id)
+ 
+         container = None
+-        client = docker.from_env()
++        client = get_docker_client()
+         try:
+             container = start_container(exec_spec, client, logger, build_mode=build_mode)
+ 
+@@ -181,6 +183,10 @@ def run_instance(
+ 
+         output_paths = []
+         for cld, test_patch, code_patch, patch_id in zip(caching_log_dir, test_patches, code_patches, patch_ids):
++            # gold_pre / gold_post 只参与覆盖率与 tests_gold，不影响 resolved。
++            # 全量跑分时用 SWT_SKIP_GOLD=1 跳过，省下三分之一的容器启动。
++            if os.environ.get("SWT_SKIP_GOLD") == "1" and patch_id in ("gold_pre", "gold_post"):
++                continue
+             exec_spec.test_directives = get_test_directives(model_patch if test_patch is None else test_patch, exec_spec.repo)
+             exec_spec.patch_list = [] if code_patch is None else [code_patch]
+             exec_spec.patch_list += [test_patch]
+@@ -197,7 +203,7 @@ def run_instance(
+ 
+ 
+ def run_eval_exec_spec(exec_spec: ExecSpec, model_patch: str, log_dir: Optional[Path]=None, build_mode: BuildMode = "api") -> Tuple[str, Path]:
+-    client = docker.from_env()
++    client = get_docker_client()
+     instance_id = exec_spec.instance_id
+ 
+     if log_dir is None:
+@@ -277,10 +283,7 @@ def run_instances(
+ 
+     # print number of existing instance images
+     instance_image_ids = {x.exec_spec.instance_image_key for x in test_specs}
+-    existing_images = {
+-        tag for i in client.images.list(all=True)
+-        for tag in i.tags if tag in instance_image_ids
+-    }
++    existing_images = {tag for tag in list_images(client) if tag in instance_image_ids}
+     if not force_rebuild and len(existing_images):
+         print(f"Found {len(existing_images)} existing instance images. Will reuse them.")
+ 
+@@ -488,4 +491,4 @@ def make_run_report(
+     Path("evaluation_results").mkdir(parents=True, exist_ok=True)
+     with open(report_file, "w") as f:
+         print(json.dumps(report, indent=4), file=f)
+-    print(f"Report written to {report_file}")
+\ No newline at end of file
++    print(f"Report written to {report_file}")
