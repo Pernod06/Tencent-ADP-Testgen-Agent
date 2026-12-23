@@ -1,6 +1,7 @@
 # fork: https://github.com/logic-star-ai/swt-bench.git
 # base commit: be12d4c8e7a5315a6bd60b0cad72736e96a4af3e 2026-11-04 12:56:33 +0100 Merge pull request #53 from logic-star-ai/feat/bugstack-verified-results
-# 新增文件 src/docker_client.py 已包含在 benchmark/swt-bench/work/upstream/ 里。
+# 未跟踪的新增文件 src/docker_client.py 在仓库里位于 benchmark/swt-bench/work/upstream/src/，
+# 在轨迹包里位于 method/harness/docker_client.py。
 
 diff --git a/src/constants.py b/src/constants.py
 index 4805b26..65d5a48 100644
@@ -204,10 +205,21 @@ index 60868af..32c634d 100644
              trace_test_cmd = f"{trace_pattern} {cleaned_test_cmd}"
          return trace_test_cmd
 diff --git a/src/main.py b/src/main.py
-index 15e1974..92b0138 100644
+index 15e1974..23fd890 100644
 --- a/src/main.py
 +++ b/src/main.py
-@@ -17,6 +17,7 @@ from src.docker_utils import (
+@@ -6,8 +6,10 @@ if TYPE_CHECKING:
+     from docker_build import BuildMode
+ 
+ import docker
++import fcntl
+ import json
+ import resource
++from pathlib import Path
+ 
+ from argparse import ArgumentParser
+ from typing import List, Tuple, Optional, Dict, Literal
+@@ -17,6 +19,7 @@ from src.docker_utils import (
      clean_images,
  )
  
@@ -215,15 +227,37 @@ index 15e1974..92b0138 100644
  from src.dataset import get_dataset_from_preds, get_gold_predictions
  from src.utils import str2bool
  from run_evaluation import run_instances, make_run_report
-@@ -48,7 +49,7 @@ def run(
+@@ -48,7 +51,13 @@ def run(
      # set open file limit
      assert len(run_id) > 0, "Run ID must be provided"
      resource.setrlimit(resource.RLIMIT_NOFILE, (open_file_limit, open_file_limit))
 -    client = docker.from_env()
++    # 增量评测与最终全量评测可能同时使用同一 run_id。按 run_id 串行化，
++    # 避免两个评测进程重复启动同一实例并在共享日志目录上互相覆盖。
++    lock_path = Path("run_instance_swt_logs") / run_id / ".eval.lock"
++    lock_path.parent.mkdir(parents=True, exist_ok=True)
++    lock_file = lock_path.open("a+", encoding="utf-8")
++    fcntl.flock(lock_file, fcntl.LOCK_EX)
 +    client = get_docker_client()
  
      # load predictions as map of instance_id to prediction
      if predictions_path == 'gold':
+@@ -82,6 +91,8 @@ def run(
+     # clean images + make final report
+     clean_images(client, existing_images, cache_level, clean)
+     make_run_report(predicted_tests, full_dataset, client, run_id, exec_mode)
++    fcntl.flock(lock_file, fcntl.LOCK_UN)
++    lock_file.close()
+ 
+ 
+ if __name__ == "__main__":
+@@ -136,4 +147,4 @@ if __name__ == "__main__":
+     )
+     args = parser.parse_args()
+ 
+-    run(**vars(args))
+\ No newline at end of file
++    run(**vars(args))
 diff --git a/src/prepare_images.py b/src/prepare_images.py
 index ce24460..5b2f8aa 100644
 --- a/src/prepare_images.py

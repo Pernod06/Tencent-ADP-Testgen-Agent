@@ -60,6 +60,7 @@ DENIED_TOOLS = (
     "ReportFindings", "LSP", "REPL", "Mods", "Component",
 )
 CONTAINER_ENABLED = os.environ.get("SWT_AGENT_CONTAINER", "1") != "0"
+ALLOW_HOST_FALLBACK = os.environ.get("SWT_ALLOW_HOST_FALLBACK", "0") == "1"
 PRUNE_INSTANCE_IMAGE = os.environ.get("SWT_PRUNE_INSTANCE_IMAGE", "0") == "1"
 GEN_SETTINGS = json.dumps({"alwaysThinkingEnabled": False,
                            "permissions": {"allow": [
@@ -248,7 +249,7 @@ def checkout(task, dst):
 
 @contextmanager
 def agent_container_for(instance, case):
-    """按需启动评测容器；关闭或启动失败时返回 None，生成退回宿主沙箱。"""
+    """按需启动评测容器；关闭时返回 None，启动失败默认 fail closed。"""
     if not CONTAINER_ENABLED:
         yield None
         return
@@ -258,6 +259,10 @@ def agent_container_for(instance, case):
     except Exception as error:
         print(f"容器内 CodeBuddy 不可用：{type(error).__name__}: {error}", flush=True)
         container.close()
+        if not ALLOW_HOST_FALLBACK:
+            raise RuntimeError(
+                f"容器启动失败，已禁止回退到宿主环境：{type(error).__name__}: {error}"
+            ) from error
         yield None
         return
     try:

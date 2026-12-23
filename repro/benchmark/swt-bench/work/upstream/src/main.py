@@ -6,8 +6,10 @@ if TYPE_CHECKING:
     from docker_build import BuildMode
 
 import docker
+import fcntl
 import json
 import resource
+from pathlib import Path
 
 from argparse import ArgumentParser
 from typing import List, Tuple, Optional, Dict, Literal
@@ -49,6 +51,12 @@ def run(
     # set open file limit
     assert len(run_id) > 0, "Run ID must be provided"
     resource.setrlimit(resource.RLIMIT_NOFILE, (open_file_limit, open_file_limit))
+    # 增量评测与最终全量评测可能同时使用同一 run_id。按 run_id 串行化，
+    # 避免两个评测进程重复启动同一实例并在共享日志目录上互相覆盖。
+    lock_path = Path("run_instance_swt_logs") / run_id / ".eval.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = lock_path.open("a+", encoding="utf-8")
+    fcntl.flock(lock_file, fcntl.LOCK_EX)
     client = get_docker_client()
 
     # load predictions as map of instance_id to prediction
@@ -83,6 +91,8 @@ def run(
     # clean images + make final report
     clean_images(client, existing_images, cache_level, clean)
     make_run_report(predicted_tests, full_dataset, client, run_id, exec_mode)
+    fcntl.flock(lock_file, fcntl.LOCK_UN)
+    lock_file.close()
 
 
 if __name__ == "__main__":

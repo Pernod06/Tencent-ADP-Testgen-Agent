@@ -27,6 +27,8 @@ RUNTIME_VOLUME = "swt-agent-runtime"
 INFERENCE_TIMEOUT = 1800
 MODEL_ENV = ("CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN", "CODEBUDDY_BASE_URL",
              "CODEBUDDY_INTERNET_ENVIRONMENT")
+PSEUDO_REFS = ("ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD",
+               "REVERT_HEAD", "BISECT_HEAD", "AUTO_MERGE")
 _RUNTIME_LOCK = Lock()
 _RUNTIME_READY = False
 
@@ -48,6 +50,30 @@ def _node_binary():
     if not node:
         raise RuntimeError("运行容器内 CodeBuddy 需要本机 node")
     return Path(node).resolve()
+
+
+def future_history_cleanup_script(repo, base):
+    """删除 refs/reflog、伪引用和不可达 Git 对象，并验证未来提交已不可读。
+
+    只删 refs 不够：实例镜像来自完整 clone，`git fsck --unreachable` 仍会列出
+    基线之后的提交和 blob，模型可以直接 `git show` 读到官方修复。这里必须同时
+    剪掉不可达对象，并在启动 CodeBuddy 前确认对象库里没有残留。
+    """
+    pseudo = " ".join(PSEUDO_REFS)
+    return (
+        f"cd {repo} && git checkout -q --detach {base} && "
+        "git for-each-ref --format='%(refname)' | while read -r ref; do "
+        'git update-ref -d "$ref"; done && '
+        "git reflog expire --expire=now --all && "
+        f"for ref in {pseudo}; do git update-ref -d \"$ref\"; done && "
+        "git gc --prune=now --quiet && "
+        'test -z "$(git for-each-ref)" && '
+        # fsck 会因为仓库里既有的损坏对象返回非零，这里只关心不可达对象，
+        # 不能让它的退出码中断整条清理链。
+        "remaining=\"$(git fsck --no-reflogs --unreachable 2>/dev/null || true)\" && "
+        "if printf '%s\\n' \"$remaining\" | grep -q '^unreachable '; then "
+        "printf '%s\\n' \"$remaining\" | head -20 >&2; exit 1; fi && exit 0"
+    )
 
 
 class AgentContainer:
@@ -141,22 +167,15 @@ class AgentContainer:
         return result.exit_code, result.output.decode("utf-8", "replace")
 
     def _strip_future_history(self):
-        """删掉指向基线之后提交的引用，模型查不到官方修复。
+        """删掉基线之后的引用并清理不可达对象，模型查不到官方修复。
 
         实例镜像带着完整仓库历史，HEAD 停在基线提交上，但分支和标签仍然指向未来提交，
         `git log --all`、`git show <sha>`、`git log -S 关键词` 都能直接看到官方修复。
-        删掉全部引用并过期 reflog 之后，只剩 HEAD 可达的历史；对象仍在对象库里，
-        但没有引用路径，常规 git 命令拿不到它们的 SHA。
+        删掉引用、reflog 和伪引用后还要用 `git gc --prune=now` 真正清掉不可达对象；
+        否则模型仍可用 `git fsck --unreachable` 找出未来提交的 SHA。
         """
         base = self.instance["base_commit"]
-        script = (
-            f"cd {REPO} && git checkout -q --detach {base} && "
-            "git for-each-ref --format='%(refname)' | while read -r ref; do "
-            'git update-ref -d "$ref"; done && '
-            "git reflog expire --expire=now --all && "
-            'test -z "$(git for-each-ref)"'
-        )
-        code, output = self._exec(["bash", "-lc", script])
+        code, output = self._exec(["bash", "-lc", future_history_cleanup_script(REPO, base)])
         if code:
             raise RuntimeError(f"清理容器仓库引用失败：{output[-300:]}")
 

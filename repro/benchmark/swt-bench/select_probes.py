@@ -9,6 +9,7 @@
 """
 
 import argparse
+import fcntl
 import json
 import random
 import re
@@ -375,6 +376,11 @@ def main():
     out_path = Path(args.out).resolve()
     selection_path = (Path(args.selection).resolve() if args.selection
                       else out_path.with_name(out_path.stem + ".selection.json"))
+    # 增量选择与最终全量汇总可能同时读写同一份 selection 记录，串行化后
+    # 后启动的一侧会读到已经落盘的挑选结果并跳过，避免旧记录覆盖新记录。
+    lock_file = open(selection_path.with_name(selection_path.name + ".lock"),
+                     "a+", encoding="utf-8")
+    fcntl.flock(lock_file, fcntl.LOCK_EX)
     tasks = load_tasks(args.dataset)
     instances = [d for d in sorted(case_root.iterdir())
                  if d.is_dir() and "__" in d.name and (d / "state.json").exists()]
@@ -427,6 +433,8 @@ def main():
     for record in records.values():
         methods[record["method"]] = methods.get(record["method"], 0) + 1
     print(f"挑选记录 {selection_path}\n预测文件 {out_path}\n方法分布 {methods}", flush=True)
+    fcntl.flock(lock_file, fcntl.LOCK_UN)
+    lock_file.close()
 
 
 if __name__ == "__main__":
